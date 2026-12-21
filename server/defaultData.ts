@@ -162,20 +162,6 @@ export function createDefaultCmsData(): StoredCmsData {
     ],
     projects: [
       {
-        id: 'proj-ember-kitchen',
-        name: 'Ember Table — Signature Menu Reel',
-        description:
-          'Slow-motion restaurant reel highlighting truffle burgers, open-flame plating, and warm evening ambience for weekend reservations.',
-        clientName: 'Ember Table Bistro',
-        category: 'Restaurant',
-        date: '2026-11-26',
-        thumbnailUrl: '/src/assets/images/portfolio_restaurant_reel_1797836303111.jpg',
-        mediaUrls: ['/src/assets/images/portfolio_restaurant_reel_1797836303111.jpg'],
-        reelUrl: 'https://instagram.com/instant_.cuts',
-        featured: true,
-        createdAt: '2026-11-26T09:30:00.000Z',
-      },
-      {
         id: 'proj-studio-showreel',
         name: 'Instant Cuts — 2026 Showreel',
         description:

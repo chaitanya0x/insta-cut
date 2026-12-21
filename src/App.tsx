@@ -13,6 +13,7 @@ import { Footer } from './components/Footer';
 import { ProjectModal } from './components/ProjectModal';
 import { ScrollProgress } from './components/ScrollProgress';
 import { AmbientBackground } from './components/AmbientBackground';
+import { subscribePublicProjects } from './lib/projectsCloud';
 const AdminPortal = lazy(() =>
   import('./components/admin/AdminPortal').then((m) => ({ default: m.AdminPortal })),
 );
@@ -35,6 +36,8 @@ export default function App() {
     typeof window !== 'undefined' ? window.location.pathname : '/',
   );
   const [siteData, setSiteData] = useState<SiteData | null>(null);
+  const [cloudProjects, setCloudProjects] = useState<ProjectItem[]>([]);
+  const [cloudInitialized, setCloudInitialized] = useState(false);
   const [loadError, setLoadError] = useState('');
   const [activeProject, setActiveProject] = useState<ProjectItem | null>(null);
   const [preselectedService, setPreselectedService] = useState<string | undefined>();
@@ -94,6 +97,15 @@ export default function App() {
     }
   }, [refreshSiteData]);
 
+  // Live public subscription to permanent Firestore projects (visible to everyone with the link)
+  useEffect(() => {
+    const unsubscribe = subscribePublicProjects((items, initialized) => {
+      setCloudProjects(items);
+      setCloudInitialized(initialized);
+    });
+    return unsubscribe;
+  }, []);
+
   const handleNavigateSection = useCallback((id: string) => {
     if (id === 'top') {
       window.scrollTo({ top: 0, behavior: 'smooth' });
@@ -139,6 +151,27 @@ export default function App() {
     );
   }
 
+  // Use permanent Firestore projects as the single source of truth once initialized
+  const useCloudProjects = cloudInitialized || cloudProjects.length > 0;
+  const effectiveSiteData: SiteData = useCloudProjects
+    ? {
+        ...siteData,
+        projects: cloudProjects,
+        analytics: {
+          ...siteData.analytics,
+          totalProjects: cloudProjects.length,
+          totalReels: cloudProjects.filter(
+            (p) =>
+              p.category === 'Reels' ||
+              p.category === 'Restaurant' ||
+              p.category === 'Product' ||
+              p.category === 'Advertisement',
+          ).length,
+          totalWebsites: cloudProjects.filter((p) => p.category === 'Websites').length,
+        },
+      }
+    : siteData;
+
   // Hidden /admin CMS route
   if (isAdminPath(pathname)) {
     return (
@@ -157,8 +190,10 @@ export default function App() {
         <AdminPortal
           token={adminToken}
           onTokenChange={setAdminToken}
-          siteData={siteData}
+          siteData={effectiveSiteData}
           onSiteUpdated={setSiteData}
+          cloudInitialized={useCloudProjects}
+          starterProjects={siteData.projects}
           startInNewProject={startInNewProject}
           initialTab={initialAdminTab}
           onGoHome={() => {
@@ -196,7 +231,7 @@ export default function App() {
           onBookWebsite={() => handleSelectService('Business Website (₹2,499)')}
         />
         <PortfolioSection
-          projects={siteData.projects}
+          projects={effectiveSiteData.projects}
           onOpenProject={setActiveProject}
         />
         <ServicesSection

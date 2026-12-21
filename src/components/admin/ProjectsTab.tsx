@@ -1,16 +1,32 @@
 import { useEffect, useRef, useState, type FormEvent } from 'react';
+import { onAuthStateChanged, signInWithPopup, signOut, type User } from 'firebase/auth';
 import {
+  CheckCircle2,
+  Cloud,
   Film,
   Globe,
   ImagePlus,
   Link2,
   Pencil,
+  ShieldAlert,
   Star,
   Trash2,
   Video,
   X,
 } from 'lucide-react';
 import type { ProjectCategory, ProjectItem, SiteData } from '../../types';
+import {
+  BOOTSTRAPPED_ADMIN_EMAIL,
+  auth,
+  googleProvider,
+  isOwnerAdminUser,
+} from '../../lib/firebase';
+import {
+  createCloudProject,
+  deleteCloudProject,
+  importProjectsToCloud,
+  updateCloudProject,
+} from '../../lib/projectsCloud';
 import { safeHref } from '../../lib/safeUrl';
 import { MediaFrame } from '../MediaFrame';
 import { MediaUploader } from './MediaUploader';
@@ -18,6 +34,8 @@ import { MediaUploader } from './MediaUploader';
 interface ProjectsTabProps {
   token: string;
   projects: ProjectItem[];
+  cloudInitialized?: boolean;
+  starterProjects?: ProjectItem[];
   defaultFormOpen?: boolean;
   onSiteUpdated: (site: SiteData) => void;
   onNotify: (msg: string, isError?: boolean) => void;
@@ -81,9 +99,16 @@ const emptyWebsiteDraft = (): BoxDraft => ({
 export function ProjectsTab({
   token,
   projects,
+  cloudInitialized = false,
+  starterProjects = [],
   onSiteUpdated,
   onNotify,
 }: ProjectsTabProps) {
+  const [cloudUser, setCloudUser] = useState<User | null>(() => auth.currentUser);
+  const [cloudAuthReady, setCloudAuthReady] = useState(false);
+  const [cloudConnecting, setCloudConnecting] = useState(false);
+  const [importingStarters, setImportingStarters] = useState(false);
+
   const [reelDraft, setReelDraft] = useState<BoxDraft>(emptyReelDraft);
   const [reelSaving, setReelSaving] = useState(false);
 
@@ -99,6 +124,65 @@ export function ProjectsTab({
   const [modalConfirmDelete, setModalConfirmDelete] = useState(false);
   const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
   const editThumbSectionRef = useRef<HTMLDivElement | null>(null);
+  const cloudCardRef = useRef<HTMLDivElement | null>(null);
+
+  const isCloudOwner = isOwnerAdminUser(cloudUser);
+
+  useEffect(() => {
+    const unsub = onAuthStateChanged(auth, (u) => {
+      setCloudUser(u);
+      setCloudAuthReady(true);
+    });
+    return unsub;
+  }, []);
+
+  const connectCloudOwner = async () => {
+    setCloudConnecting(true);
+    try {
+      const cred = await signInWithPopup(auth, googleProvider);
+      if (!isOwnerAdminUser(cred.user)) {
+        onNotify(
+          `Please sign in with your owner Google account (${BOOTSTRAPPED_ADMIN_EMAIL}) to publish projects permanently.`,
+          true,
+        );
+        return;
+      }
+      onNotify('Cloud storage connected. Every project you publish now stays live forever.');
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Google sign-in was cancelled.';
+      if (!msg.includes('popup-closed-by-user')) {
+        onNotify('Could not connect Google account. Please try again.', true);
+      }
+    } finally {
+      setCloudConnecting(false);
+    }
+  };
+
+  const ensureCloudOwner = async (): Promise<User | null> => {
+    if (isOwnerAdminUser(auth.currentUser)) {
+      return auth.currentUser;
+    }
+    cloudCardRef.current?.scrollIntoView({ behavior: 'smooth', block: 'center' });
+    onNotify(
+      `Click "Connect Google" above (${BOOTSTRAPPED_ADMIN_EMAIL}) once to save projects permanently for everyone with the link.`,
+      true,
+    );
+    return null;
+  };
+
+  const handleImportStarters = async () => {
+    const user = await ensureCloudOwner();
+    if (!user) return;
+    setImportingStarters(true);
+    try {
+      const count = await importProjectsToCloud(starterProjects, user.uid);
+      onNotify(`Saved ${count} existing project${count === 1 ? '' : 's'} permanently to the cloud.`);
+    } catch {
+      onNotify('Could not save existing projects to cloud storage.', true);
+    } finally {
+      setImportingStarters(false);
+    }
+  };
 
   useEffect(() => {
     if (!editing) return;
@@ -134,41 +218,59 @@ export function ProjectsTab({
     }
     setSaving(true);
     try {
+      const owner = await ensureCloudOwner();
+      if (!owner) {
+        return;
+      }
       const thumb = draft.thumbnailUrl.trim();
-      const payload = {
-        name: draft.name.trim(),
-        description: draft.description.trim(),
-        clientName: draft.clientName.trim(),
-        category: kind === 'website' ? 'Websites' : draft.category,
-        thumbnailUrl: thumb,
-        mediaUrls: thumb ? [thumb] : [],
-        videoUrl: kind === 'reel' ? draft.videoUrl.trim() : '',
-        reelUrl: kind === 'reel' ? draft.linkUrl.trim() : '',
-        websiteUrl: kind === 'website' ? draft.linkUrl.trim() : '',
-        featured: draft.featured,
-      };
-      const res = await fetch('/api/admin/projects', {
+      await createCloudProject(
+        {
+          name: draft.name.trim(),
+          description: draft.description.trim(),
+          clientName: draft.clientName.trim(),
+          category: kind === 'website' ? 'Websites' : draft.category,
+          date: draft.date,
+          thumbnailUrl: thumb,
+          videoUrl: kind === 'reel' ? draft.videoUrl.trim() : '',
+          reelUrl: kind === 'reel' ? draft.linkUrl.trim() : '',
+          websiteUrl: kind === 'website' ? draft.linkUrl.trim() : '',
+          featured: draft.featured,
+        },
+        owner.uid,
+      );
+      // Best-effort sync to server cache without blocking permanent cloud publish
+      void fetch('/api/admin/projects', {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
           Authorization: `Bearer ${token}`,
         },
-        body: JSON.stringify(payload),
-      });
-      const json = (await res.json()) as { site?: SiteData; error?: string };
-      if (!res.ok || !json.site) {
-        onNotify(json.error || 'Could not publish project.', true);
-        return;
-      }
-      onSiteUpdated(json.site);
+        body: JSON.stringify({
+          name: draft.name.trim(),
+          description: draft.description.trim(),
+          clientName: draft.clientName.trim(),
+          category: kind === 'website' ? 'Websites' : draft.category,
+          thumbnailUrl: thumb,
+          mediaUrls: [],
+          videoUrl: kind === 'reel' ? draft.videoUrl.trim() : '',
+          reelUrl: kind === 'reel' ? draft.linkUrl.trim() : '',
+          websiteUrl: kind === 'website' ? draft.linkUrl.trim() : '',
+          featured: draft.featured,
+        }),
+      })
+        .then((r) => r.json())
+        .then((j: { site?: SiteData }) => {
+          if (j.site) onSiteUpdated(j.site);
+        })
+        .catch(() => {});
       reset();
       onNotify(
         kind === 'reel'
-          ? 'Reel published to the live website.'
-          : 'Website project published to the live website.',
+          ? 'Reel saved permanently and live on the home page for everyone.'
+          : 'Website saved permanently and live on the home page for everyone.',
       );
-    } catch {
-      onNotify('Network error while publishing project.', true);
+    } catch (err) {
+      onNotify(err instanceof Error ? err.message : 'Could not publish project to cloud storage.', true);
     } finally {
       setSaving(false);
     }
@@ -215,40 +317,29 @@ export function ProjectsTab({
     }
     setEditSaving(true);
     try {
+      const owner = await ensureCloudOwner();
+      if (!owner) {
+        return;
+      }
       const thumb = editing.draft.thumbnailUrl.trim();
       const isWebsite = editing.draft.category === 'Websites';
-      const payload = {
+      await updateCloudProject(editing.id, {
         name: editing.draft.name.trim(),
         description: editing.draft.description.trim(),
         clientName: editing.draft.clientName.trim(),
         category: editing.draft.category,
         date: editing.draft.date,
         thumbnailUrl: thumb,
-        mediaUrls: thumb ? [thumb] : [],
         videoUrl: isWebsite ? '' : editing.draft.videoUrl.trim(),
         reelUrl: isWebsite ? '' : editing.draft.linkUrl.trim(),
         websiteUrl: isWebsite ? editing.draft.linkUrl.trim() : '',
         featured: editing.draft.featured,
-      };
-      const res = await fetch(`/api/admin/projects/${encodeURIComponent(editing.id)}`, {
-        method: 'PUT',
-        headers: {
-          'Content-Type': 'application/json',
-          Authorization: `Bearer ${token}`,
-        },
-        body: JSON.stringify(payload),
       });
-      const json = (await res.json()) as { site?: SiteData; error?: string };
-      if (!res.ok || !json.site) {
-        onNotify(json.error || 'Could not update project.', true);
-        return;
-      }
-      onSiteUpdated(json.site);
       setEditing(null);
       setModalConfirmDelete(false);
-      onNotify('Project updated and replaced live.');
-    } catch {
-      onNotify('Network error while saving changes.', true);
+      onNotify('Project updated permanently on the live home page.');
+    } catch (err) {
+      onNotify(err instanceof Error ? err.message : 'Could not update project.', true);
     } finally {
       setEditSaving(false);
     }
@@ -256,42 +347,30 @@ export function ProjectsTab({
 
   const handleDelete = async (id: string) => {
     try {
-      const res = await fetch(`/api/admin/projects/${encodeURIComponent(id)}`, {
-        method: 'DELETE',
-        headers: { Authorization: `Bearer ${token}` },
-      });
-      const json = (await res.json()) as { site?: SiteData; error?: string };
-      if (!res.ok || !json.site) {
-        onNotify(json.error || 'Could not delete project.', true);
+      const owner = await ensureCloudOwner();
+      if (!owner) {
         return;
       }
+      await deleteCloudProject(id, owner.uid);
       setConfirmDeleteId(null);
       setModalConfirmDelete(false);
       setEditing((curr) => (curr?.id === id ? null : curr));
-      onSiteUpdated(json.site);
       onNotify('Project permanently deleted from the website.');
-    } catch {
-      onNotify('Network error while deleting project.', true);
+    } catch (err) {
+      onNotify(err instanceof Error ? err.message : 'Could not delete project.', true);
     }
   };
 
   const toggleFeatured = async (p: ProjectItem) => {
     try {
-      const res = await fetch(`/api/admin/projects/${encodeURIComponent(p.id)}`, {
-        method: 'PUT',
-        headers: {
-          'Content-Type': 'application/json',
-          Authorization: `Bearer ${token}`,
-        },
-        body: JSON.stringify({ featured: !p.featured }),
-      });
-      const json = (await res.json()) as { site?: SiteData; error?: string };
-      if (res.ok && json.site) {
-        onSiteUpdated(json.site);
-        onNotify(!p.featured ? 'Pinned as Featured.' : 'Removed from Featured.');
+      const owner = await ensureCloudOwner();
+      if (!owner) {
+        return;
       }
-    } catch {
-      onNotify('Could not update project.', true);
+      await updateCloudProject(p.id, { featured: !p.featured });
+      onNotify(!p.featured ? 'Pinned as Featured.' : 'Removed from Featured.');
+    } catch (err) {
+      onNotify(err instanceof Error ? err.message : 'Could not update project.', true);
     }
   };
 
@@ -302,8 +381,79 @@ export function ProjectsTab({
           Upload Projects
         </h2>
         <p className="mt-1 text-sm text-zinc-400">
-          Use the dedicated Reels box or Website box below to control each project’s preview image, link, and details.
+          Projects are saved permanently in cloud storage so everyone who opens your website link always sees them on the home page.
         </p>
+      </div>
+
+      {/* Permanent Cloud Storage Connection Card */}
+      <div
+        ref={cloudCardRef}
+        className={`flex flex-wrap items-center justify-between gap-4 rounded-2xl border p-5 ${
+          isCloudOwner
+            ? 'border-emerald-400/35 bg-emerald-950/20'
+            : 'border-amber-400/40 bg-amber-950/20'
+        }`}
+      >
+        <div className="flex items-start gap-3">
+          {isCloudOwner ? (
+            <CheckCircle2 className="mt-0.5 h-5 w-5 shrink-0 text-emerald-400" aria-hidden="true" />
+          ) : (
+            <ShieldAlert className="mt-0.5 h-5 w-5 shrink-0 text-amber-300" aria-hidden="true" />
+          )}
+          <div>
+            <p className="text-sm font-semibold text-white">
+              {isCloudOwner
+                ? 'Permanent Cloud Storage Active'
+                : cloudUser
+                  ? 'Wrong Google Account Connected'
+                  : 'Connect Google to Save Projects Forever'}
+            </p>
+            <p className="mt-0.5 text-xs text-zinc-300">
+              {isCloudOwner
+                ? `Signed in as ${cloudUser?.email}. Every upload, edit, and preview image stays permanently live on the home page for everyone with the link.`
+                : cloudUser
+                  ? `You signed in as ${cloudUser.email}. Please switch to ${BOOTSTRAPPED_ADMIN_EMAIL} to publish permanently.`
+                  : `Verify once with your owner Google account (${BOOTSTRAPPED_ADMIN_EMAIL}) to lock permanent cloud publishing. Visitors see your projects automatically with no login needed.`}
+            </p>
+          </div>
+        </div>
+
+        <div className="flex flex-wrap items-center gap-2.5">
+          {isCloudOwner && !cloudInitialized && starterProjects.length > 0 && (
+            <button
+              type="button"
+              disabled={importingStarters}
+              onClick={() => void handleImportStarters()}
+              className="btn-cyan-interactive inline-flex min-h-[38px] cursor-pointer items-center gap-1.5 rounded-xl px-4 py-2 text-xs font-semibold disabled:opacity-60"
+            >
+              <Cloud className="h-3.5 w-3.5" aria-hidden="true" />
+              {importingStarters ? 'Saving...' : `Save ${starterProjects.length} Existing Projects`}
+            </button>
+          )}
+          {!isCloudOwner ? (
+            <button
+              type="button"
+              disabled={cloudConnecting || !cloudAuthReady}
+              onClick={() => void connectCloudOwner()}
+              className="btn-amber-interactive inline-flex min-h-[40px] cursor-pointer items-center gap-2 rounded-xl px-4 py-2 text-xs font-semibold disabled:opacity-60"
+            >
+              <Cloud className="h-4 w-4" aria-hidden="true" />
+              {cloudConnecting
+                ? 'Connecting...'
+                : cloudUser
+                  ? 'Switch Google Account'
+                  : 'Connect Google'}
+            </button>
+          ) : (
+            <button
+              type="button"
+              onClick={() => void signOut(auth)}
+              className="cursor-pointer rounded-xl border border-white/15 px-3 py-1.5 text-xs font-medium text-zinc-300 transition-colors hover:bg-white/10 hover:text-white"
+            >
+              Disconnect Cloud
+            </button>
+          )}
+        </div>
       </div>
 
       {/* Two Separate Upload Boxes */}

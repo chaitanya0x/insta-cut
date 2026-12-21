@@ -52,6 +52,8 @@ interface AdminPortalProps {
   onTokenChange: (token: string | null) => void;
   siteData: SiteData;
   onSiteUpdated: (site: SiteData) => void;
+  cloudInitialized?: boolean;
+  starterProjects?: SiteData['projects'];
   startInNewProject?: boolean;
   initialTab?: 'overview' | 'projects' | 'inquiries';
   onGoHome: () => void;
@@ -100,6 +102,8 @@ export function AdminPortal({
   onTokenChange,
   siteData,
   onSiteUpdated,
+  cloudInitialized = false,
+  starterProjects = [],
   startInNewProject = false,
   initialTab,
   onGoHome,
@@ -1119,6 +1123,8 @@ export function AdminPortal({
             <ProjectsTab
               token={token}
               projects={siteData.projects}
+              cloudInitialized={cloudInitialized}
+              starterProjects={starterProjects}
               defaultFormOpen={startInNewProject}
               onSiteUpdated={syncSite}
               onNotify={notify}
